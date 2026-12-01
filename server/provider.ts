@@ -31,7 +31,7 @@ import {
 } from "./accounts";
 import { AgyProcess, locateAgyBinary, getAgyVersion, isAgyVersionSupported } from "./agy";
 import { attachmentsDir, clearAttachments, linkUpload, writeAttachment } from "./attachments";
-import { readToolPermission } from "./agysettings";
+import { readOrchestratorSettings, readToolPermission } from "./agysettings";
 import {
   isObservedTool,
   isSnapshotTool,
@@ -47,6 +47,9 @@ import {
   catalogCacheKey,
   currentModels,
   invalidateCatalogCache,
+  isOrchestratorModelId,
+  orchestratorSettingsJson,
+  resolveOrchestratorConfig,
   resolveThinking,
 } from "./catalog";
 import {
@@ -1647,6 +1650,9 @@ async function configureSession(
 ): Promise<void> {
   const session = requireSession(state, input.sessionId);
   const changes = input.changes;
+  const wasOrchestrator = isOrchestratorModelId(session.selection.model);
+  const prevPlanner = session.settings.orchestratorPlanner;
+  const prevExecutor = session.settings.orchestratorExecutor;
 
   if (changes.model !== undefined) {
     session.selection.model = changes.model === null ? undefined : changes.model;
@@ -1675,6 +1681,35 @@ async function configureSession(
   // A newly selected model may be the one the provider option's effort belongs to, and a newly
   // selected tier wins over it; either way the committed config below has to carry the winner.
   applyProviderEffort(session);
+
+  const isOrchestrator = isOrchestratorModelId(session.selection.model);
+  const orchSettingsChanged =
+    isOrchestrator &&
+    ((changes.settings?.orchestratorPlanner !== undefined &&
+      changes.settings.orchestratorPlanner !== prevPlanner) ||
+      (changes.settings?.orchestratorExecutor !== undefined &&
+        changes.settings.orchestratorExecutor !== prevExecutor));
+  if (!wasOrchestrator && isOrchestrator) {
+    const orch = resolvedOrchestratorForSession(session);
+    emitNotice(
+      session,
+      emit,
+      "orchestrator-active",
+      "info",
+      "Orchestrator active",
+      buildOrchestratorNoticeDescription(orch),
+    );
+  } else if (orchSettingsChanged && session.process?.running) {
+    const orch = resolvedOrchestratorForSession(session);
+    emitNotice(
+      session,
+      emit,
+      "orchestrator-updated",
+      "info",
+      "Orchestrator configuration updated",
+      `${buildOrchestratorNoticeDescription(orch)} Takes effect on your next message.`,
+    );
+  }
 
   // agy fixes the model, mode, and approval flags at launch, so a change is applied by restarting
   // the CLI. That restart is deferred to the start of the next turn: killing the process here
@@ -2252,6 +2287,9 @@ function ensureProcess(session: Session, emit: Emit): AgyProcess {
   // override: its env is exactly what Paseo configured.
   const home = accountHome(session.accountId);
   if (home !== null) syncShadowHome(session.accountId);
+  const settingsJson = isOrchestratorModelId(session.selection.model)
+    ? orchestratorSettingsJson(resolvedOrchestratorForSession(session))
+    : undefined;
   const process = new AgyProcess(
     {
       cwd: session.config.cwd,
@@ -2270,6 +2308,7 @@ function ensureProcess(session: Session, emit: Emit): AgyProcess {
       agent: selectedAgent(session),
       conversationId: session.conversationId ?? undefined,
       sandbox: isSettingOn(session.settings.sandbox),
+      settingsJson,
       addDirs: session.addDirs,
       skipPermissions: approvalPolicy(session) === "skip",
       outputSchemaPath: session.launchPending.schema ? session.schemaPath : undefined,
@@ -3612,13 +3651,54 @@ export function sessionTransportSetting(session: { settings: Record<string, Json
   return defaultTransport();
 }
 
+export function resolvedOrchestratorForSession(session: {
+  accountId: string;
+  settings: Readonly<Record<string, unknown>>;
+}) {
+  return resolveOrchestratorConfig(
+    session.accountId,
+    session.settings,
+    readOrchestratorSettings(accountGeminiRoot(session.accountId)),
+  );
+}
+
+export function buildOrchestratorNoticeDescription(orch: {
+  plannerLabel: string;
+  executorLabel: string;
+}): string {
+  return `Planner: ${orch.plannerLabel} · Executor: ${orch.executorLabel}. Change Planner or Executor in Session Settings.`;
+}
+
 export function buildSettings(session: ConfigStateSession): readonly ProviderSetting[] {
   const policy = approvalPolicy(session);
   // Antigravity decides through its own setting unless the user overrides it here, so the row
   // names that value rather than guessing at what a headless run will do. `agy` reads it from the
   // account's home, so this does too: the value a launch would actually use.
   const permission = readToolPermission(accountGeminiRoot(session.accountId)) ?? "unknown";
+  const orch = isOrchestratorModelId(session.selection.model)
+    ? resolvedOrchestratorForSession(session)
+    : null;
   return [
+    ...(orch
+      ? [
+          {
+            type: "select" as const,
+            id: "orchestratorPlanner",
+            label: "Planner",
+            description: "Model and thinking level used for planning phases.",
+            value: orch.planner,
+            options: orch.options,
+          },
+          {
+            type: "select" as const,
+            id: "orchestratorExecutor",
+            label: "Executor",
+            description: "Model and thinking level used for execution phases.",
+            value: orch.executor,
+            options: orch.options,
+          },
+        ]
+      : []),
     ...((session.availableAgents && session.availableAgents.length > 0) || session.agent !== undefined
       ? [
           {

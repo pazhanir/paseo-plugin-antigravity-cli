@@ -78,6 +78,8 @@ export interface AgyLaunchConfig {
   addDirs?: readonly string[];
   /** Passes --sandbox, which restricts what terminal commands may reach. */
   sandbox?: boolean;
+  /** Session-only settings JSON passed via --settings (e.g. orchestrator planner/executor). */
+  settingsJson?: string;
   /**
    * Omits `--disable-slash-commands`, so a turn whose text starts with `/<name>` is expanded into
    * that command. Verified 2026-09-23: without this flag a command never expands, and with it a
@@ -218,6 +220,7 @@ export function buildAgyArgs(config: AgyLaunchConfig): string[] {
   if (config.mode && config.mode !== "default") args.push("--mode", config.mode);
   if (config.conversationId) args.push("--conversation", config.conversationId);
   if (config.sandbox) args.push("--sandbox");
+  if (config.settingsJson) args.push("--settings", config.settingsJson);
   if (config.skipPermissions) args.push("--dangerously-skip-permissions");
   // Launch-time only: the schema applies to every turn of the process, which is why a schema turn
   // gets its own launch and the process is replaced again before the next plain turn.

@@ -8,6 +8,7 @@ import type {
   ProviderThinkingOption,
 } from "@getpaseo/plugin/server/provider";
 import { accountHome } from "./accounts";
+import { type OrchestratorSettings } from "./agysettings";
 import { resolveAgyBinary } from "./agy";
 
 const execFileAsync = promisify(execFile);
@@ -15,6 +16,14 @@ const execFileAsync = promisify(execFile);
 /** The flash family, whose default tier is the model the CLI prefers out of the box. */
 export const DEFAULT_MODEL_ID = "gemini-3.8-flash";
 export const DEFAULT_MODE_ID = "default";
+/** Synthetic catalog model id that collapses all `gemini-pro-orchestrator*` variants into one entry. */
+export const ORCHESTRATOR_MODEL_ID = "orchestrator";
+const ORCHESTRATOR_SLUG = /^gemini-pro-orchestrator(?:$|-)/;
+
+/** Whether `id` selects Orchestrator (either the synthetic catalog id or a persisted backend slug). */
+export function isOrchestratorModelId(id: string | undefined): boolean {
+  return id === ORCHESTRATOR_MODEL_ID || (id !== undefined && ORCHESTRATOR_SLUG.test(id));
+}
 
 /** The tier a family defaults to when it has one, as `agy models` lists it first. */
 const DEFAULT_TIER = "high";
@@ -88,7 +97,10 @@ const MODELS_TIMEOUT_MS = 20_000;
  * was run with, and switching the active account has to show that account's list immediately rather
  * than after the 10-minute TTL, or a rediscovery under the previous account.
  */
-const cache = new Map<string, { key: string; at: number; models: readonly ProviderModel[] }>();
+const cache = new Map<
+  string,
+  { key: string; at: number; models: readonly ProviderModel[]; orchestratorSlug?: string }
+>();
 
 /**
  * Identity of the CLI whose model list is cached. A different binary, a rebuilt one, and a
@@ -147,13 +159,16 @@ async function loadModels(
   // is the real home and adds no override: its env is exactly the daemon's.
   const home = accountHome(accountId);
   let models: readonly ProviderModel[] = [];
+  let orchestratorSlug: string | undefined;
   try {
     const { stdout } = await execFileAsync(resolveAgyBinary(binary), ["models"], {
       timeout: MODELS_TIMEOUT_MS,
       maxBuffer: 4 * 1024 * 1024,
       ...(home === null ? {} : { env: { ...process.env, HOME: home } }),
     });
-    models = groupModels(parseModels(stdout));
+    const parsed = parseModels(stdout);
+    orchestratorSlug = parsed.find((row) => ORCHESTRATOR_SLUG.test(row.id))?.id;
+    models = groupModels(parsed);
   } catch (error) {
     console.error(
       `[antigravity] falling back to bundled model list for account ${accountId}: ${describe(error)}`,
@@ -161,7 +176,7 @@ async function loadModels(
   }
 
   const resolved = models.length > 0 ? models : FALLBACK_MODELS;
-  cache.set(accountId, { key, at: Date.now(), models: resolved });
+  cache.set(accountId, { key, at: Date.now(), models: resolved, orchestratorSlug });
   return resolved;
 }
 
@@ -218,7 +233,21 @@ export function groupModels(rows: readonly ProviderModel[]): readonly ProviderMo
 
   const models: ProviderModel[] = [];
   const emitted = new Set<string>();
+  let emittedOrchestrator = false;
   for (const row of rows) {
+    if (ORCHESTRATOR_SLUG.test(row.id)) {
+      if (!emittedOrchestrator) {
+        emittedOrchestrator = true;
+        models.push({
+          id: ORCHESTRATOR_MODEL_ID,
+          label: "Orchestrator",
+          description:
+            "Plan with one model and execute with another — configure Planner & Executor in session settings",
+          isDefault: false,
+        });
+      }
+      continue;
+    }
     const split = splitTier(row.id);
     const tiers = split ? families.get(split.base) : undefined;
     if (!split || !tiers || tiers.size < 2) {
@@ -245,6 +274,115 @@ export function groupModels(rows: readonly ProviderModel[]): readonly ProviderMo
   return models;
 }
 
+export interface OrchestratorRoleOption {
+  readonly label: string;
+  readonly value: string;
+}
+
+/**
+ * Resolves the concrete `gemini-pro-orchestrator*` CLI slug for Orchestrator. Preserves a
+ * persisted backend slug (`gemini-pro-orchestrator-neon`, etc.) if already selected, otherwise
+ * uses the first orchestrator slug discovered for this account (falling back to
+ * `gemini-pro-orchestrator`).
+ */
+export function resolveOrchestratorBackendSlug(
+  modelId: string | undefined,
+  accountId: string,
+): string {
+  if (modelId && ORCHESTRATOR_SLUG.test(modelId)) return modelId;
+  return cache.get(accountId)?.orchestratorSlug ?? "gemini-pro-orchestrator";
+}
+
+/**
+ * Expands all non-orchestrator models for `accountId` into combined `Model (Effort)` options for
+ * Orchestrator's Planner and Executor selects.
+ */
+export function orchestratorRoleOptions(accountId: string): readonly OrchestratorRoleOption[] {
+  const options: OrchestratorRoleOption[] = [];
+  for (const model of currentModels(accountId)) {
+    if (isOrchestratorModelId(model.id)) continue;
+    const tiers = model.thinkingOptions ?? [];
+    if (tiers.length > 0) {
+      for (const tier of tiers) {
+        options.push({
+          label: `${model.label} (${tier.label})`,
+          value: `${model.id}-${tier.id}`,
+        });
+      }
+    } else {
+      options.push({ label: model.label, value: model.id });
+    }
+  }
+  return options;
+}
+
+function defaultSlugForFamily(model: ProviderModel): string {
+  const tiers = model.thinkingOptions ?? [];
+  if (tiers.length === 0) return model.id;
+  const high = tiers.find((t) => t.id === DEFAULT_TIER);
+  const chosen = high?.id ?? model.defaultThinkingOptionId ?? tiers[0].id;
+  return `${model.id}-${chosen}`;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+/**
+ * Resolves active Planner & Executor slugs, display labels, and selectable options for an
+ * Orchestrator session, preferring explicit session settings, then saved `settings.json` values,
+ * then account defaults (`high` effort first).
+ */
+export function resolveOrchestratorConfig(
+  accountId: string,
+  settings: Readonly<Record<string, unknown>>,
+  saved?: OrchestratorSettings | null,
+): {
+  planner: string;
+  executor: string;
+  plannerLabel: string;
+  executorLabel: string;
+  options: readonly OrchestratorRoleOption[];
+} {
+  const baseOptions = [...orchestratorRoleOptions(accountId)];
+  const eligible = currentModels(accountId).filter((m) => !isOrchestratorModelId(m.id));
+  const plannerModel = eligible[0];
+  const defaultPlanner = plannerModel ? defaultSlugForFamily(plannerModel) : DEFAULT_MODEL_ID;
+
+  const executorModel =
+    eligible.find(
+      (m) => m.id !== plannerModel?.id && /(?:hydrogen|flash|sonnet)/i.test(m.id),
+    ) ??
+    eligible.find((m) => m.id !== plannerModel?.id) ??
+    plannerModel;
+  const defaultExecutor = executorModel ? defaultSlugForFamily(executorModel) : defaultPlanner;
+
+  const planner =
+    nonEmptyString(settings.orchestratorPlanner) ?? saved?.planner ?? defaultPlanner;
+  const executor =
+    nonEmptyString(settings.orchestratorExecutor) ?? saved?.executor ?? defaultExecutor;
+
+  for (const slug of [planner, executor]) {
+    if (slug && !baseOptions.some((opt) => opt.value === slug)) {
+      baseOptions.push({ label: slug, value: slug });
+    }
+  }
+
+  const labelFor = (slug: string) => baseOptions.find((opt) => opt.value === slug)?.label ?? slug;
+  return {
+    planner,
+    executor,
+    plannerLabel: labelFor(planner),
+    executorLabel: labelFor(executor),
+    options: baseOptions,
+  };
+}
+
+/** Formats the `--settings` JSON payload overriding `orchestrator.planner` and `executor`. */
+export function orchestratorSettingsJson(config: { planner: string; executor: string }): string {
+  return JSON.stringify({ orchestrator: { planner: config.planner, executor: config.executor } });
+}
+
 /**
  * The `(model, thinkingOption)` pair a session holds, resolved to what the CLI is launched with.
  * `model` may be a catalog family (`gemini-3.8-flash`) or a persisted full slug; a tier the model
@@ -257,6 +395,9 @@ export function resolveThinking(
   accountId: string,
 ): { slug?: string; options: readonly ProviderThinkingOption[]; option?: string } {
   if (!model || model.length === 0) return { options: [] };
+  if (isOrchestratorModelId(model)) {
+    return { slug: resolveOrchestratorBackendSlug(model, accountId), options: [] };
+  }
   const models = currentModels(accountId);
   const direct = models.find((entry) => entry.id === model);
   const family =

@@ -363,4 +363,98 @@ describe("resolveThinking", () => {
       },
     ]);
   });
+
+  it("collapses gemini-pro-orchestrator variants into one Orchestrator model and expands role options", async () => {
+    const modelsOutput = [
+      "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+      "gemini-4-neon-high\tGemini 4 Neon (High)",
+      "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)",
+      "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+      "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+      "gemini-pro-orchestrator\tOrchestrator (Carbon)",
+      "gemini-pro-orchestrator-argon\tOrchestrator (Argon)",
+    ].join("\n");
+    writeFileSync(
+      join(tempDir, "models.txt"),
+      modelsOutput,
+      "utf8",
+    );
+    // Test catalog grouping directly with parseModels + groupModels, and live discovery via loadModels
+    const {
+      ORCHESTRATOR_MODEL_ID,
+      groupModels,
+      isOrchestratorModelId,
+      orchestratorRoleOptions,
+      parseModels,
+      resolveOrchestratorConfig,
+      resolveThinking,
+      buildCatalog,
+    } = await import("./catalog");
+
+    const grouped = groupModels(parseModels(modelsOutput));
+    const orchestratorRows = grouped.filter((m) => isOrchestratorModelId(m.id));
+    expect(orchestratorRows).toHaveLength(1);
+    expect(orchestratorRows[0]).toMatchObject({
+      id: ORCHESTRATOR_MODEL_ID,
+      label: "Orchestrator",
+      isDefault: false,
+    });
+    expect(orchestratorRows[0]?.thinkingOptions).toBeUndefined();
+
+    // Verify loadModels discovers and caches orchestratorSlug & resolves role options
+    process.env.FAKE_MODELS_OK = "1";
+    const fakeScript = join(tempDir, "fake-orch-agy.sh");
+    writeFileSync(
+      fakeScript,
+      `#!/bin/sh\nif [ "$1" = "models" ]; then cat "${join(tempDir, "models.txt")}"; exit 0; fi\nexit 0\n`,
+      "utf8",
+    );
+    chmodSync(fakeScript, 0o755);
+
+    await buildCatalog(DEFAULT_ACCOUNT_ID, fakeScript);
+    expect(resolveThinking(ORCHESTRATOR_MODEL_ID, undefined, DEFAULT_ACCOUNT_ID)).toEqual({
+      slug: "gemini-pro-orchestrator-neon",
+      options: [],
+    });
+    expect(resolveThinking("gemini-pro-orchestrator-argon", "high", DEFAULT_ACCOUNT_ID)).toEqual({
+      slug: "gemini-pro-orchestrator-argon",
+      options: [],
+    });
+
+    const roleOpts = orchestratorRoleOptions(DEFAULT_ACCOUNT_ID);
+    expect(roleOpts.some((o) => o.value.includes("orchestrator"))).toBe(false);
+    expect(roleOpts).toContainEqual({ label: "Gemini 4 Neon (XHigh)", value: "gemini-4-neon-xhigh" });
+    expect(roleOpts).toContainEqual({ label: "Gemini 4 Hydrogen (High)", value: "gemini-4-hydrogen-high" });
+
+    // Defaults pick high tier when available
+    expect(resolveOrchestratorConfig(DEFAULT_ACCOUNT_ID, {})).toMatchObject({
+      planner: "gemini-4-neon-high",
+      executor: "gemini-4-hydrogen-high",
+      plannerLabel: "Gemini 4 Neon (High)",
+      executorLabel: "Gemini 4 Hydrogen (High)",
+    });
+
+    // Saved settings.json values override defaults, and explicit session settings beat saved
+    expect(
+      resolveOrchestratorConfig(
+        DEFAULT_ACCOUNT_ID,
+        {},
+        { planner: "gemini-4-neon-xhigh", executor: "gemini-4-hydrogen-medium" },
+      ),
+    ).toMatchObject({
+      planner: "gemini-4-neon-xhigh",
+      executor: "gemini-4-hydrogen-medium",
+    });
+
+    expect(
+      resolveOrchestratorConfig(
+        DEFAULT_ACCOUNT_ID,
+        { orchestratorPlanner: "gemini-4-hydrogen-high" },
+        { planner: "gemini-4-neon-xhigh", executor: "gemini-4-hydrogen-medium" },
+      ),
+    ).toMatchObject({
+      planner: "gemini-4-hydrogen-high",
+      executor: "gemini-4-hydrogen-medium",
+    });
+  });
 });

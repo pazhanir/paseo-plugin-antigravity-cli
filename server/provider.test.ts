@@ -1085,6 +1085,89 @@ describe("launch settings", () => {
     expect(readArgv()[readArgv().indexOf("--agent") + 1]).toBe("code-reviewer");
   });
 
+  it("exposes Planner and Executor selects only when Orchestrator is selected and launches with --settings", async () => {
+    const { connection, events } = await connect();
+    await openSession(connection, { model: "gemini-3.8-flash" });
+
+    // Hidden for non-orchestrator models
+    expect(setting(events, "orchestratorPlanner")).toBeUndefined();
+    expect(setting(events, "orchestratorExecutor")).toBeUndefined();
+
+    // Switch to Orchestrator
+    await connection.send({
+      type: "session.configure",
+      requestId: "cfg-orch-1",
+      sessionId: "session-1",
+      changes: { model: "orchestrator" },
+    });
+
+    const plannerSetting = setting(events, "orchestratorPlanner");
+    const executorSetting = setting(events, "orchestratorExecutor");
+    expect(plannerSetting?.type).toBe("select");
+    expect(executorSetting?.type).toBe("select");
+
+    const activeNotice = events.find(
+      (event) => event.type === "session.notice" && event.notice.id === "orchestrator-active",
+    );
+    expect(activeNotice).toMatchObject({
+      notice: { severity: "info", title: "Orchestrator active" },
+    });
+
+    // Customize Planner and Executor, then run a turn
+    await connection.send({
+      type: "session.configure",
+      requestId: "cfg-orch-2",
+      sessionId: "session-1",
+      changes: {
+        settings: {
+          orchestratorPlanner: "gemini-3.8-flash-high",
+          orchestratorExecutor: "gemini-3.8-flash-low",
+        },
+      },
+    });
+
+    await prompt(connection, "orchestrate this");
+    await waitFor(() => turns(events, "completed")[0], "orchestrator turn to complete");
+
+    const argv = readArgv();
+    expect(argv).toContain("--model");
+    expect(argv[argv.indexOf("--model") + 1]).toMatch(/^gemini-pro-orchestrator/);
+    expect(argv).toContain("--settings");
+    expect(JSON.parse(argv[argv.indexOf("--settings") + 1])).toEqual({
+      orchestrator: {
+        planner: "gemini-3.8-flash-high",
+        executor: "gemini-3.8-flash-low",
+      },
+    });
+    expect(argv).not.toContain("--effort");
+
+    // Changing Executor while running relaunches CLI on the next turn with new --settings
+    await connection.send({
+      type: "session.configure",
+      requestId: "cfg-orch-3",
+      sessionId: "session-1",
+      changes: { settings: { orchestratorExecutor: "gemini-3.8-flash-medium" } },
+    });
+    const updatedNotice = events.find(
+      (event) => event.type === "session.notice" && event.notice.id === "orchestrator-updated",
+    );
+    expect(updatedNotice).toMatchObject({
+      notice: { severity: "info", title: "Orchestrator configuration updated" },
+    });
+
+    await prompt(connection, "second turn", "m2");
+    await waitFor(() => turns(events, "completed")[1], "second orchestrator turn");
+    const allArgvs = readArgvLog();
+    expect(allArgvs).toHaveLength(2);
+    const secondArgv = allArgvs[1];
+    expect(JSON.parse(secondArgv[secondArgv.indexOf("--settings") + 1])).toEqual({
+      orchestrator: {
+        planner: "gemini-3.8-flash-high",
+        executor: "gemini-3.8-flash-medium",
+      },
+    });
+  });
+
   it("takes --agent off the CLI when the setting is the default agent", async () => {
     const { connection, events } = await connect();
     await openSession(connection, { providerOptions: { agent: "code-reviewer" } });

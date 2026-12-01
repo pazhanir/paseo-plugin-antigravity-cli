@@ -75,6 +75,25 @@ describe("buildAgyArgs", () => {
     expect(args[args.indexOf("--effort") + 1]).toBe("max");
     expect(args).toContain("--agent");
     expect(args[args.indexOf("--agent") + 1]).toBe("code-reviewer");
+    expect(args).not.toContain("--settings");
+  });
+
+  it("includes --settings when settingsJson is provided", () => {
+    const payload = JSON.stringify({
+      orchestrator: { planner: "gemini-4-neon-high", executor: "gemini-4-hydrogen-medium" },
+    });
+    const args = buildAgyArgs({
+      cwd: "/test/cwd",
+      skipPermissions: false,
+      model: "gemini-pro-orchestrator-neon",
+      settingsJson: payload,
+    });
+
+    expect(args).toContain("--model");
+    expect(args[args.indexOf("--model") + 1]).toBe("gemini-pro-orchestrator-neon");
+    expect(args).toContain("--settings");
+    expect(args[args.indexOf("--settings") + 1]).toBe(payload);
+    expect(args).not.toContain("--effort");
   });
 });
 

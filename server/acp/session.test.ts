@@ -5781,5 +5781,103 @@ describe("ACP Parity & Advanced Flows (Phase 3c)", () => {
         await router.close();
       });
     });
+
+    describe("Orchestrator support in ACP", () => {
+      it("exposes Planner/Executor settings, emits notice, sets model without thought_level, and restarts client on change", async () => {
+        const connection = createAcpConnection(ACP_CAPABILITIES, options);
+        connection.onEvent((e) => events.push(e));
+
+        await connection.send({
+          type: "session.open",
+          requestId: "r-orch-open",
+          sessionId: "s-orch",
+          config: makeConfig({ model: "gemini-3.8-flash", settings: { transport: "acp" } }),
+          history: "skip",
+        });
+
+        // Switch to Orchestrator before running a turn
+        await connection.send({
+          type: "session.configure",
+          requestId: "r-orch-cfg1",
+          sessionId: "s-orch",
+          changes: {
+            model: "orchestrator",
+            settings: {
+              orchestratorPlanner: "gemini-3.8-flash-high",
+              orchestratorExecutor: "gemini-3.8-flash-low",
+            },
+          },
+        });
+
+        const cfgEvent = [...events]
+          .reverse()
+          .find((e) => e.type === "session.config" && e.sessionId === "s-orch") as any;
+        expect(cfgEvent.config.settings.find((s: any) => s.id === "orchestratorPlanner")).toMatchObject({
+          value: "gemini-3.8-flash-high",
+        });
+        expect(cfgEvent.config.settings.find((s: any) => s.id === "orchestratorExecutor")).toMatchObject({
+          value: "gemini-3.8-flash-low",
+        });
+
+        const activeNotice = events.find(
+          (e) => e.type === "session.notice" && e.sessionId === "s-orch" && e.notice.id === "orchestrator-active",
+        );
+        expect(activeNotice).toBeDefined();
+
+        // Run turn 1
+        fakeAgent.queuePromptResult({ stopReason: "end_turn" });
+        await connection.send({
+          type: "session.prompt",
+          sessionId: "s-orch",
+          prompt: {
+            clientMessageId: "m1",
+            delivery: "auto",
+            input: { type: "message", content: [{ type: "text", text: "Hello orchestrator" }] },
+          },
+        });
+        await waitForTurnCompletion("s-orch");
+
+        // Startup setConfigOption called for model (backend orchestrator slug), NOT thought_level
+        const setConfigReqs = fakeAgent.requestsFor("session/set_config_option") as ReadonlyArray<{
+          params?: { configId?: string; value?: unknown };
+        }>;
+        expect(setConfigReqs.some((r) => r.params?.configId === "model" && String(r.params?.value).startsWith("gemini-pro-orchestrator"))).toBe(true);
+        expect(setConfigReqs.some((r) => r.params?.configId === "thought_level")).toBe(false);
+
+        // Changing executor while client is running triggers restart + orchestrator-updated notice
+        await connection.send({
+          type: "session.configure",
+          requestId: "r-orch-cfg2",
+          sessionId: "s-orch",
+          changes: {
+            settings: { orchestratorExecutor: "gemini-3.8-flash-medium" },
+          },
+        });
+        const updatedNotice = events.find(
+          (e) => e.type === "session.notice" && e.sessionId === "s-orch" && e.notice.id === "orchestrator-updated",
+        );
+        expect(updatedNotice).toBeDefined();
+
+        // Next prompt relaunches a fresh ACP connection (initialize count = 2)
+        fakeAgent.queuePromptResult({ stopReason: "end_turn" });
+        await connection.send({
+          type: "session.prompt",
+          sessionId: "s-orch",
+          prompt: {
+            clientMessageId: "m2",
+            delivery: "auto",
+            input: { type: "message", content: [{ type: "text", text: "Second turn" }] },
+          },
+        });
+        const secondStarted = events.filter(
+          (e): e is Extract<ProviderEvent, { type: "session.turn" }> =>
+            e.type === "session.turn" && e.sessionId === "s-orch" && e.state === "started",
+        )[1];
+        await waitForTurnCompletion("s-orch", secondStarted?.turnId);
+        expect(fakeAgent.requestsFor("initialize")).toHaveLength(2);
+
+        await connection.close();
+      });
+    });
   });
 });

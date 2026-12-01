@@ -33,7 +33,14 @@ import {
 } from "../backfill";
 import { toolFailureError } from "../protocol";
 import { readToolPermission } from "../agysettings";
-import { buildCatalog, DEFAULT_MODE_ID, resolveThinking } from "../catalog";
+import {
+  buildCatalog,
+  DEFAULT_MODE_ID,
+  isOrchestratorModelId,
+  orchestratorSettingsJson,
+  resolveOrchestratorBackendSlug,
+  resolveThinking,
+} from "../catalog";
 import { discoverCommands, SYSTEM_COMMANDS, type AgyCommand } from "../commands";
 import { PASEO_MCP_PREFIX, type McpServerConfig } from "../mcp";
 import { pluginDataDir, unsafePathChars } from "../plugindata";
@@ -54,6 +61,7 @@ import { TranscriptStore, transcriptExists } from "../transcript";
 import {
   ACP_CAPABILITIES,
   approvalPolicy,
+  buildOrchestratorNoticeDescription,
   childSessionId,
   childTurnId,
   configState,
@@ -66,6 +74,7 @@ import {
   renderPart,
   resolveAccountId,
   resolveChildCwd,
+  resolvedOrchestratorForSession,
   turnFailure,
   IMPLEMENT_MODE_ID,
   IMPLEMENT_PLAN_TEXT,
@@ -455,6 +464,7 @@ export function buildOneShotAgyArgs(options: {
   mode?: string;
   accountId: string;
   skipPermissions: boolean;
+  settingsJson?: string;
   extraArgs?: readonly string[];
 }): string[] {
   const thinking = resolveThinking(options.model, options.thinkingOption, options.accountId);
@@ -471,6 +481,9 @@ export function buildOneShotAgyArgs(options: {
   ];
   if (thinking.slug) {
     args.push("--model", thinking.slug);
+  }
+  if (options.settingsJson) {
+    args.push("--settings", options.settingsJson);
   }
   if (options.mode && options.mode !== "default" && options.mode !== PLAN_MODE_ID) {
     args.push("--mode", options.mode);
@@ -1550,6 +1563,11 @@ function handleProcessExitOrCrash(session: AcpSession, error: Error, emit: Emit)
   }
 }
 
+function sessionOrchestratorSettingsJson(session: AcpSession): string | undefined {
+  if (!isOrchestratorModelId(session.selection.model)) return undefined;
+  return orchestratorSettingsJson(resolvedOrchestratorForSession(session));
+}
+
 async function ensureClient(session: AcpSession, emit: Emit): Promise<AgyAcpClient> {
   if (session.client?.running && session.client.sessionId) {
     return session.client;
@@ -1581,6 +1599,7 @@ async function ensureClient(session: AcpSession, emit: Emit): Promise<AgyAcpClie
           binary,
           env,
           skipPermissions,
+          settingsJson: sessionOrchestratorSettingsJson(session),
           extraArgs: options.extraArgs,
         },
         {
@@ -1746,13 +1765,16 @@ async function ensureClient(session: AcpSession, emit: Emit): Promise<AgyAcpClie
         }
       }
       if (session.selection.model) {
+        const targetModel = isOrchestratorModelId(session.selection.model)
+          ? resolveOrchestratorBackendSlug(session.selection.model, session.accountId)
+          : session.selection.model;
         try {
-          await client.setConfigOption("model", session.selection.model);
+          await client.setConfigOption("model", targetModel);
         } catch {
           // Best-effort at session startup
         }
       }
-      if (session.selection.thinkingOption) {
+      if (session.selection.thinkingOption && !isOrchestratorModelId(session.selection.model)) {
         try {
           await client.setConfigOption("thought_level", session.selection.thinkingOption);
         } catch {
@@ -2526,6 +2548,7 @@ async function promptSession(
       mode: session.selection.mode,
       accountId: session.accountId,
       skipPermissions: approvalPolicy(session) === "skip",
+      settingsJson: sessionOrchestratorSettingsJson(session),
       extraArgs: options.extraArgs,
     });
 
@@ -3027,6 +3050,10 @@ async function configureSession(
   emit: Emit,
 ): Promise<void> {
   const { changes } = input;
+  const wasOrchestrator = isOrchestratorModelId(session.selection.model);
+  const prevPlanner = session.settings.orchestratorPlanner;
+  const prevExecutor = session.settings.orchestratorExecutor;
+
   if (changes.mode !== undefined && changes.mode !== null) {
     session.selection.mode = changes.mode;
     if (session.client?.running) {
@@ -3035,15 +3062,9 @@ async function configureSession(
   }
   if (changes.model !== undefined && changes.model !== null) {
     session.selection.model = changes.model;
-    if (session.client?.running) {
-      await session.client.setConfigOption("model", changes.model);
-    }
   }
   if (changes.thinkingOption !== undefined && changes.thinkingOption !== null) {
     session.selection.thinkingOption = changes.thinkingOption;
-    if (session.client?.running) {
-      await session.client.setConfigOption("thought_level", changes.thinkingOption);
-    }
   }
   if (changes.settings) {
     if (changes.settings.shareMcp !== undefined && changes.settings.shareMcp !== session.settings.shareMcp) {
@@ -3071,6 +3092,58 @@ async function configureSession(
       );
     }
     session.settings = { ...session.settings, ...changes.settings, transport: "acp" };
+  }
+
+  const isOrchestrator = isOrchestratorModelId(session.selection.model);
+  const orchSettingsChanged =
+    isOrchestrator &&
+    ((changes.settings?.orchestratorPlanner !== undefined &&
+      changes.settings.orchestratorPlanner !== prevPlanner) ||
+      (changes.settings?.orchestratorExecutor !== undefined &&
+        changes.settings.orchestratorExecutor !== prevExecutor));
+
+  if (wasOrchestrator !== isOrchestrator || orchSettingsChanged) {
+    const clientWasRunning = Boolean(session.client?.running);
+    if (clientWasRunning && session.client) {
+      await session.client.close();
+      session.client = null;
+    }
+    if (!wasOrchestrator && isOrchestrator) {
+      const orch = resolvedOrchestratorForSession(session);
+      emitNotice(
+        session,
+        emit,
+        "orchestrator-active",
+        "info",
+        "Orchestrator active",
+        buildOrchestratorNoticeDescription(orch),
+      );
+    } else if (orchSettingsChanged && clientWasRunning) {
+      const orch = resolvedOrchestratorForSession(session);
+      emitNotice(
+        session,
+        emit,
+        "orchestrator-updated",
+        "info",
+        "Orchestrator configuration updated",
+        `${buildOrchestratorNoticeDescription(orch)} Takes effect on your next message.`,
+      );
+    }
+  } else {
+    if (changes.model !== undefined && changes.model !== null && session.client?.running) {
+      const targetModel = isOrchestrator
+        ? resolveOrchestratorBackendSlug(changes.model, session.accountId)
+        : changes.model;
+      await session.client.setConfigOption("model", targetModel);
+    }
+    if (
+      changes.thinkingOption !== undefined &&
+      changes.thinkingOption !== null &&
+      !isOrchestrator &&
+      session.client?.running
+    ) {
+      await session.client.setConfigOption("thought_level", changes.thinkingOption);
+    }
   }
 
   emit({

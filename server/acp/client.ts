@@ -29,6 +29,8 @@ export interface AgyAcpClientConfig {
   binary?: string;
   env?: Readonly<Record<string, string>>;
   skipPermissions?: boolean;
+  /** Session-only settings JSON passed via --settings before the `acp` subcommand. */
+  settingsJson?: string;
   extraArgs?: readonly string[];
 }
 
@@ -167,7 +169,10 @@ export class AgyAcpClient extends EventEmitter {
     if (this.connection) return;
 
     const binary = resolveAgyBinary(this.config.binary);
-    const args = ["acp"];
+    const args = [
+      ...(this.config.settingsJson ? ["--settings", this.config.settingsJson] : []),
+      "acp",
+    ];
     if (this.config.skipPermissions) {
       args.push("--dangerously-skip-permissions");
     }

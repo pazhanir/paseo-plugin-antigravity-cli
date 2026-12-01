@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -626,6 +626,40 @@ describe("AgyAcpClient", () => {
 
     // The process did not exit on stdin closure, so SIGTERM was sent
     expect(exitInfo).toEqual({ code: null, signal: "SIGTERM" });
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("places --settings before the acp subcommand when settingsJson is provided", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "acp-settings-test-"));
+    const scriptPath = join(tempDir, "capture-args.sh");
+    const argsFile = join(tempDir, "args.txt");
+    writeFileSync(
+      scriptPath,
+      `#!/bin/sh\nprintf '%s\\n' "$@" > "${argsFile}.tmp" && mv "${argsFile}.tmp" "${argsFile}"\nwhile read -r line; do :; done\n`,
+      { mode: 0o755 },
+    );
+
+    const payload = JSON.stringify({
+      orchestrator: { planner: "gemini-4-neon-high", executor: "gemini-4-hydrogen-medium" },
+    });
+    const client = new AgyAcpClient(
+      {
+        cwd: tempDir,
+        binary: scriptPath,
+        settingsJson: payload,
+      },
+      { exitGraceStepMs: 50 },
+    );
+
+    client.start();
+    const deadline = Date.now() + 2000;
+    while (!existsSync(argsFile) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await client.close();
+
+    const captured = readFileSync(argsFile, "utf8").trim().split("\n");
+    expect(captured).toEqual(["--settings", payload, "acp"]);
     rmSync(tempDir, { recursive: true, force: true });
   });
 

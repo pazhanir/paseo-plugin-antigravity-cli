@@ -38,3 +38,32 @@ export function readToolPermission(geminiRoot: string): string | null {
   const value = readSettingsFile(geminiRoot)?.toolPermission;
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
+
+export interface OrchestratorSettings {
+  readonly planner?: string;
+  readonly executor?: string;
+}
+
+/**
+ * Reads any saved `orchestrator` planner/executor slugs from Antigravity's `settings.json`
+ * (`{ "orchestrator": { "planner": "...", "executor": "..." } }`). Returns `null` when absent
+ * or malformed so callers can fall back to account model defaults.
+ */
+export function readOrchestratorSettings(geminiRoot: string): OrchestratorSettings | null {
+  const raw = readSettingsFile(geminiRoot)?.orchestrator;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const planner =
+    typeof record.planner === "string" && record.planner.trim().length > 0
+      ? record.planner.trim()
+      : undefined;
+  const executor =
+    typeof record.executor === "string" && record.executor.trim().length > 0
+      ? record.executor.trim()
+      : undefined;
+  if (!planner && !executor) return null;
+  return {
+    ...(planner ? { planner } : {}),
+    ...(executor ? { executor } : {}),
+  };
+}
