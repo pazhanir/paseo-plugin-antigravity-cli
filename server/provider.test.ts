@@ -1168,6 +1168,33 @@ describe("launch settings", () => {
     });
   });
 
+  it("normalizes legacy persisted orchestrator slug to 'orchestrator' in configState on cold cache and preserves CLI slug", async () => {
+    const { connection, events } = await connect();
+    await openSession(connection, { model: "gemini-pro-orchestrator-neon" });
+
+    const configEvent = events.find((e) => e.type === "session.config");
+    expect(configEvent).toBeDefined();
+    if (configEvent?.type === "session.config") {
+      expect(configEvent.config.model).toBe("orchestrator");
+      expect(configEvent.config.models).toContainEqual(
+        expect.objectContaining({
+          id: "orchestrator",
+          label: "Orchestrator",
+          aliases: ["gemini-pro-orchestrator-neon"],
+        }),
+      );
+    }
+    expect(setting(events, "orchestratorPlanner")?.type).toBe("select");
+    expect(setting(events, "orchestratorExecutor")?.type).toBe("select");
+
+    await prompt(connection, "hello legacy orchestrator");
+    await waitFor(() => turns(events, "completed")[0], "legacy orchestrator turn");
+
+    const argv = readArgv();
+    expect(argv[argv.indexOf("--model") + 1]).toBe("gemini-pro-orchestrator-neon");
+    expect(argv).toContain("--settings");
+  });
+
   it("takes --agent off the CLI when the setting is the default agent", async () => {
     const { connection, events } = await connect();
     await openSession(connection, { providerOptions: { agent: "code-reviewer" } });

@@ -398,6 +398,11 @@ describe("resolveThinking", () => {
       id: ORCHESTRATOR_MODEL_ID,
       label: "Orchestrator",
       isDefault: false,
+      aliases: [
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-argon",
+      ],
     });
     expect(orchestratorRows[0]?.thinkingOptions).toBeUndefined();
 
@@ -455,6 +460,41 @@ describe("resolveThinking", () => {
     ).toMatchObject({
       planner: "gemini-4-hydrogen-high",
       executor: "gemini-4-hydrogen-medium",
+    });
+  });
+
+  it("infers matching default Planner family from legacy orchestrator slugs", async () => {
+    const modelsOutput = [
+      "gemini-4-neon-high\tGemini 4 Neon (High)",
+      "gemini-4-carbon-high\tGemini 4 Carbon (High)",
+      "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+      "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+      "gemini-pro-orchestrator\tOrchestrator (Carbon)",
+    ].join("\n");
+    writeFileSync(join(tempDir, "models-legacy.txt"), modelsOutput, "utf8");
+    const fakeScript = join(tempDir, "fake-legacy-agy.sh");
+    writeFileSync(
+      fakeScript,
+      `#!/bin/sh\nif [ "$1" = "models" ]; then cat "${join(tempDir, "models-legacy.txt")}"; exit 0; fi\nexit 0\n`,
+      "utf8",
+    );
+    chmodSync(fakeScript, 0o755);
+
+    const { buildCatalog, resolveOrchestratorConfig } = await import("./catalog");
+    await buildCatalog(DEFAULT_ACCOUNT_ID, fakeScript);
+
+    expect(
+      resolveOrchestratorConfig(DEFAULT_ACCOUNT_ID, {}, null, "gemini-pro-orchestrator"),
+    ).toMatchObject({
+      planner: "gemini-4-carbon-high",
+      executor: "gemini-4-hydrogen-high",
+    });
+
+    expect(
+      resolveOrchestratorConfig(DEFAULT_ACCOUNT_ID, {}, null, "gemini-pro-orchestrator-neon"),
+    ).toMatchObject({
+      planner: "gemini-4-neon-high",
+      executor: "gemini-4-hydrogen-high",
     });
   });
 });

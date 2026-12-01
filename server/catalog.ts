@@ -215,6 +215,17 @@ function splitTier(id: string): { base: string; tier: Tier } | null {
   return { base: match.groups.base, tier: match.groups.tier as Tier };
 }
 
+export function orchestratorModelEntry(aliases?: readonly string[]): ProviderModel {
+  return {
+    id: ORCHESTRATOR_MODEL_ID,
+    ...(aliases && aliases.length > 0 ? { aliases: [...aliases] } : {}),
+    label: "Orchestrator",
+    description:
+      "Plan with one model and execute with another — configure Planner & Executor in session settings",
+    isDefault: false,
+  };
+}
+
 /**
  * Collapses `<family>-high|medium|low` rows into one model with a thinking option per tier, which
  * is the shape Paseo renders as a tier picker. A tier suffix with no sibling stays part of the id
@@ -224,6 +235,7 @@ function splitTier(id: string): { base: string; tier: Tier } | null {
 export function groupModels(rows: readonly ProviderModel[]): readonly ProviderModel[] {
   const families = new Map<string, Set<Tier>>();
   for (const row of rows) {
+    if (ORCHESTRATOR_SLUG.test(row.id)) continue;
     const split = splitTier(row.id);
     if (!split) continue;
     const tiers = families.get(split.base) ?? new Set<Tier>();
@@ -231,6 +243,7 @@ export function groupModels(rows: readonly ProviderModel[]): readonly ProviderMo
     families.set(split.base, tiers);
   }
 
+  const orchestratorAliases = rows.filter((r) => ORCHESTRATOR_SLUG.test(r.id)).map((r) => r.id);
   const models: ProviderModel[] = [];
   const emitted = new Set<string>();
   let emittedOrchestrator = false;
@@ -238,13 +251,7 @@ export function groupModels(rows: readonly ProviderModel[]): readonly ProviderMo
     if (ORCHESTRATOR_SLUG.test(row.id)) {
       if (!emittedOrchestrator) {
         emittedOrchestrator = true;
-        models.push({
-          id: ORCHESTRATOR_MODEL_ID,
-          label: "Orchestrator",
-          description:
-            "Plan with one model and execute with another — configure Planner & Executor in session settings",
-          isDefault: false,
-        });
+        models.push(orchestratorModelEntry(orchestratorAliases));
       }
       continue;
     }
@@ -328,6 +335,13 @@ function nonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
+function legacyPlannerPattern(selectedModelId: string | undefined): RegExp | null {
+  if (selectedModelId === "gemini-pro-orchestrator-neon") return /neon/i;
+  if (selectedModelId === "gemini-pro-orchestrator-argon") return /argon/i;
+  if (selectedModelId === "gemini-pro-orchestrator") return /carbon/i;
+  return null;
+}
+
 /**
  * Resolves active Planner & Executor slugs, display labels, and selectable options for an
  * Orchestrator session, preferring explicit session settings, then saved `settings.json` values,
@@ -337,6 +351,7 @@ export function resolveOrchestratorConfig(
   accountId: string,
   settings: Readonly<Record<string, unknown>>,
   saved?: OrchestratorSettings | null,
+  selectedModelId?: string,
 ): {
   planner: string;
   executor: string;
@@ -346,7 +361,9 @@ export function resolveOrchestratorConfig(
 } {
   const baseOptions = [...orchestratorRoleOptions(accountId)];
   const eligible = currentModels(accountId).filter((m) => !isOrchestratorModelId(m.id));
-  const plannerModel = eligible[0];
+  const plannerHint = legacyPlannerPattern(selectedModelId);
+  const plannerModel =
+    (plannerHint ? eligible.find((m) => plannerHint.test(m.id)) : undefined) ?? eligible[0];
   const defaultPlanner = plannerModel ? defaultSlugForFamily(plannerModel) : DEFAULT_MODEL_ID;
 
   const executorModel =

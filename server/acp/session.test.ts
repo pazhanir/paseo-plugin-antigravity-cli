@@ -5878,6 +5878,56 @@ describe("ACP Parity & Advanced Flows (Phase 3c)", () => {
 
         await connection.close();
       });
+
+      it("normalizes legacy persisted orchestrator slug to 'orchestrator' in configState while passing backend slug to ACP", async () => {
+        const connection = createAcpConnection(ACP_CAPABILITIES, options);
+        connection.onEvent((e) => events.push(e));
+
+        await connection.send({
+          type: "session.open",
+          requestId: "r-orch-legacy",
+          sessionId: "s-orch-legacy",
+          config: makeConfig({ model: "gemini-pro-orchestrator-neon", settings: { transport: "acp" } }),
+          history: "skip",
+        });
+
+        const cfgEvent = events.find(
+          (e) => e.type === "session.config" && e.sessionId === "s-orch-legacy",
+        ) as any;
+        expect(cfgEvent.config.model).toBe("orchestrator");
+        expect(cfgEvent.config.models).toContainEqual(
+          expect.objectContaining({
+            id: "orchestrator",
+            label: "Orchestrator",
+          }),
+        );
+        expect(cfgEvent.config.settings.find((s: any) => s.id === "orchestratorPlanner")).toBeDefined();
+        expect(cfgEvent.config.settings.find((s: any) => s.id === "orchestratorExecutor")).toBeDefined();
+
+        fakeAgent.queuePromptResult({ stopReason: "end_turn" });
+        await connection.send({
+          type: "session.prompt",
+          sessionId: "s-orch-legacy",
+          prompt: {
+            clientMessageId: "m1",
+            delivery: "auto",
+            input: { type: "message", content: [{ type: "text", text: "Legacy resume" }] },
+          },
+        });
+        await waitForTurnCompletion("s-orch-legacy");
+
+        const setConfigReqs = fakeAgent.requestsFor("session/set_config_option") as ReadonlyArray<{
+          params?: { configId?: string; value?: unknown };
+        }>;
+        expect(
+          setConfigReqs.some(
+            (r) => r.params?.configId === "model" && r.params?.value === "gemini-pro-orchestrator-neon",
+          ),
+        ).toBe(true);
+        expect(setConfigReqs.some((r) => r.params?.configId === "thought_level")).toBe(false);
+
+        await connection.close();
+      });
     });
   });
 });

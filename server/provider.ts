@@ -43,11 +43,13 @@ import {
   DEFAULT_MODE_ID,
   DEFAULT_MODEL_ID,
   MODES,
+  ORCHESTRATOR_MODEL_ID,
   buildCatalog,
   catalogCacheKey,
   currentModels,
   invalidateCatalogCache,
   isOrchestratorModelId,
+  orchestratorModelEntry,
   orchestratorSettingsJson,
   resolveOrchestratorConfig,
   resolveThinking,
@@ -3628,11 +3630,24 @@ export function configState(session: ConfigStateSession): ProviderConfigState {
     session.selection.thinkingOption,
     session.accountId,
   );
+  const orchestrator = isOrchestratorModelId(session.selection.model);
+  const baseModels = currentModels(session.accountId);
+  const models =
+    orchestrator && !baseModels.some((m) => m.id === ORCHESTRATOR_MODEL_ID)
+      ? [
+          ...baseModels,
+          orchestratorModelEntry(
+            session.selection.model && session.selection.model !== ORCHESTRATOR_MODEL_ID
+              ? [session.selection.model]
+              : undefined,
+          ),
+        ]
+      : baseModels;
   return {
-    model: session.selection.model,
+    model: orchestrator ? ORCHESTRATOR_MODEL_ID : session.selection.model,
     mode: session.selection.mode ?? DEFAULT_MODE_ID,
     thinkingOption: thinking.option,
-    models: currentModels(session.accountId),
+    models,
     modes: MODES,
     thinkingOptions: thinking.options,
     settings: buildSettings(session),
@@ -3654,11 +3669,13 @@ export function sessionTransportSetting(session: { settings: Record<string, Json
 export function resolvedOrchestratorForSession(session: {
   accountId: string;
   settings: Readonly<Record<string, unknown>>;
+  selection?: { model?: string };
 }) {
   return resolveOrchestratorConfig(
     session.accountId,
     session.settings,
     readOrchestratorSettings(accountGeminiRoot(session.accountId)),
+    session.selection?.model,
   );
 }
 
